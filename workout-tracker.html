@@ -1,0 +1,1271 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover"/>
+  <meta name="apple-mobile-web-app-capable" content="yes"/>
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
+  <meta name="theme-color" content="#0a0f1e"/>
+  <title>Workout Tracker</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { background: #0a0f1e; color: #e2e8f0; font-family: -apple-system, 'Inter', system-ui, sans-serif; }
+    body { padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom); }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <!-- React 18 -->
+  <script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+  <script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+  <!-- Babel for JSX transform -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js"></script>
+
+  <script type="text/babel">
+    const { useState, useEffect, useRef, useCallback } = React;
+
+
+// ─── UTILS ───────────────────────────────────────────────────────────────────
+function formatTime(s) { const m = Math.floor(s/60), r = s%60; return m > 0 ? `${m}:${r.toString().padStart(2,"0")}` : `${s}s`; }
+function getTodayKey() { return new Date().toISOString().slice(0,10); }
+function getLevelInfo(xp) { const lvl = Math.floor(xp/500)+1, prog = (xp%500)/500; return { level:lvl, progress:prog, xpInLevel:xp%500 }; }
+
+// ─── SUPABASE ─────────────────────────────────────────────────────────────────
+const SUPA_URL = "https://vciwkjyinfxwkzrhhbml.supabase.co";
+const SUPA_KEY = "sb_publishable_ibNxABEp3ydr9qLCZbz7Fw_-BuRb81p";
+
+async function supaFetch(path, opts = {}) {
+  const session = JSON.parse(localStorage.getItem("wt-session") || "null");
+  const headers = {
+    "apikey": SUPA_KEY, "Content-Type": "application/json",
+    ...(session?.access_token ? { "Authorization": `Bearer ${session.access_token}` } : {}),
+    ...opts.headers,
+  };
+  const res = await fetch(`${SUPA_URL}${path}`, { ...opts, headers });
+  if (!res.ok) { const err = await res.text(); throw new Error(err); }
+  const text = await res.text();
+  return text ? JSON.parse(text) : null;
+}
+
+async function signInPassword(email, password) {
+  const res = await fetch(`${SUPA_URL}/auth/v1/token?grant_type=password`, {
+    method: "POST",
+    headers: { "apikey": SUPA_KEY, "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password }),
+  });
+  const data = await res.json();
+  if (data.access_token) { localStorage.setItem("wt-session", JSON.stringify(data)); return { ok: true, data }; }
+  return { ok: false, error: data.error_description || data.msg || "Fehler" };
+}
+
+async function signUpPassword(email, password) {
+  const res = await fetch(`${SUPA_URL}/auth/v1/signup`, {
+    method: "POST",
+    headers: { "apikey": SUPA_KEY, "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password }),
+  });
+  const data = await res.json();
+  if (data.access_token) { localStorage.setItem("wt-session", JSON.stringify(data)); return { ok: true, data }; }
+  if (data.id) return { ok: true, needsConfirm: true, data };
+  return { ok: false, error: data.error_description || data.msg || "Fehler" };
+}
+
+async function refreshSession() {
+  const session = JSON.parse(localStorage.getItem("wt-session") || "null");
+  if (!session?.refresh_token) return null;
+  const res = await fetch(`${SUPA_URL}/auth/v1/token?grant_type=refresh_token`, {
+    method: "POST",
+    headers: { "apikey": SUPA_KEY, "Content-Type": "application/json" },
+    body: JSON.stringify({ refresh_token: session.refresh_token }),
+  });
+  if (!res.ok) { localStorage.removeItem("wt-session"); return null; }
+  const data = await res.json();
+  if (data.access_token) localStorage.setItem("wt-session", JSON.stringify(data));
+  return data;
+}
+
+function getSession() { return JSON.parse(localStorage.getItem("wt-session") || "null"); }
+
+async function loadCloud(userId) {
+  try {
+    const [statsRes, histRes, achRes] = await Promise.all([
+      supaFetch(`/rest/v1/workout_stats?user_id=eq.${userId}&select=*`),
+      supaFetch(`/rest/v1/workout_history?user_id=eq.${userId}&select=*&order=date.desc&limit=80`),
+      supaFetch(`/rest/v1/workout_achievements?user_id=eq.${userId}&select=*`),
+    ]);
+    const row = statsRes?.[0];
+    const s = row ? {
+      totalWorkouts: row.total_workouts, totalSets: row.total_sets,
+      totalVolume: row.total_volume, totalXP: row.total_xp,
+      streak: row.streak, lastDate: row.last_date,
+      exTotals: row.ex_totals || {}, prs: row.prs || {}, workoutTypes: row.workout_types || {},
+    } : null;
+    const h = (histRes || []).map(r => ({ date: r.date, type: r.type, legMode: r.leg_mode, sets: r.sets, volume: r.volume, xp: r.xp }));
+    const a = achRes?.[0]?.data || {};
+    return { s, h, a };
+  } catch(e) { console.error("Cloud load:", e); return null; }
+}
+
+async function saveCloud(userId, newStats, newHistory, newAch) {
+  try {
+    await supaFetch(`/rest/v1/workout_stats`, {
+      method: "POST", headers: { "Prefer": "resolution=merge-duplicates" },
+      body: JSON.stringify({
+        user_id: userId, total_workouts: newStats.totalWorkouts, total_sets: newStats.totalSets,
+        total_volume: newStats.totalVolume, total_xp: newStats.totalXP, streak: newStats.streak,
+        last_date: newStats.lastDate, ex_totals: newStats.exTotals, prs: newStats.prs,
+        workout_types: newStats.workoutTypes, updated_at: new Date().toISOString(),
+      }),
+    });
+    if (newHistory.length > 0) {
+      const rec = newHistory[0];
+      await supaFetch(`/rest/v1/workout_history`, {
+        method: "POST",
+        body: JSON.stringify({ user_id: userId, date: rec.date, type: rec.type, leg_mode: rec.legMode || null, sets: rec.sets, volume: rec.volume, xp: rec.xp }),
+      });
+    }
+    await supaFetch(`/rest/v1/workout_achievements`, {
+      method: "POST", headers: { "Prefer": "resolution=merge-duplicates" },
+      body: JSON.stringify({ user_id: userId, data: newAch, updated_at: new Date().toISOString() }),
+    });
+  } catch(e) { console.error("Cloud save:", e); }
+}
+
+// ─── EXERCISE DATABASE ────────────────────────────────────────────────────────
+// Equipment tiers: "bw" = bodyweight/minimal, "dumbbell" = home gym, "gym" = full gym
+// Each exercise has variants array: [{ tier, name, emoji }]
+
+const WORKOUTS = {
+  upper: {
+    label: "Upper Body",
+    emoji: "💪",
+    color: "#22d3ee",
+    colorDim: "#0c1828",
+    description: "Push + Pull ausgewogen",
+    sections: [
+      {
+        label: "Pull",
+        exercises: [
+          {
+            id: "lat_pull",
+            trackReps: true,
+            sets: 4, reps: "6–8", rest: 120,
+            muscles: "Latissimus, Rhombus, Bizeps",
+            milestone: { key: "lat_pull", values: [50,100,250,500], label: "Lat-Reps gesamt" },
+            variants: [
+              { tier: "bw", name: "Klimmzüge", emoji: "🏋️", cues: ["Schulterblätter zuerst runter, dann Arme beugen.", "Brust zur Stange, nicht Kinn.", "Volle Streckung unten, kein Schwung."] },
+              { tier: "dumbbell", name: "Klimmzüge + Gewichtsgurt", emoji: "⚖️", cues: ["Wie Klimmzüge, zusätzlich Gewicht am Gurt.", "Schulterblätter aktiv einziehen.", "Kontrollierter Abstieg = 3 Sek runter."] },
+              { tier: "gym", name: "Lat Pulldown", emoji: "🔧", cues: ["Breiter Griff, leicht nach hinten gelehnt.", "Stange zum Schlüsselbein, nicht zum Hals.", "Schulterblätter zusammen, dann Arme strecken."] },
+            ],
+            why: "Latissimus läuft in die Fascia thoracolumbalis — starker Lat = stabiler unterer Rücken."
+          },
+          {
+            id: "row",
+            trackReps: true,
+            sets: 4, reps: "8–10", rest: 90,
+            muscles: "Mittlerer Rücken, Trapez, hintere Schulter",
+            variants: [
+              { tier: "bw", name: "Inverted Row (Tisch)", emoji: "↩️", cues: ["Körper gerade wie Brett.", "Brust zur Stange/Tischkante.", "Schulterblätter am Ende zusammendrücken."] },
+              { tier: "dumbbell", name: "Dumbbell Row", emoji: "🏋️", cues: ["Eine Hand auf Bank, neutraler Rücken.", "Ellenbogen eng am Körper nach hinten.", "Am Ende kurz halten, dann kontrolliert senken."] },
+              { tier: "gym", name: "Cable Row / Maschinen-Row", emoji: "🔗", cues: ["Aufrechter Oberkörper, kein Zurückschaukeln.", "Ellenbogen nah am Körper.", "Schulterblätter aktiv zusammenziehen."] },
+            ]
+          },
+          {
+            id: "face_pull",
+            trackReps: true,
+            sets: 3, reps: "15", rest: 60,
+            muscles: "Hintere Schulter, Trapez, Rotatorenmanschette",
+            variants: [
+              { tier: "bw", name: "Band Face Pull", emoji: "🪢", cues: ["Band auf Augenhöhe befestigen.", "Ellenbogen hoch und nach außen.", "Außenrotation am Ende betonen."] },
+              { tier: "dumbbell", name: "Prone Y-T-W", emoji: "✈️", cues: ["Auf Bank liegen, Arme hängen lassen.", "Y: Arme diagonal oben. T: Seiten. W: gebeugt.", "Sehr leicht — hier geht es um Aktivierung."] },
+              { tier: "gym", name: "Kabelzug Face Pull", emoji: "🔧", cues: ["Seil auf Augenhöhe.", "Zum Gesicht ziehen, Ellenbogen hoch.", "Außenrotation: Hände nach hinten oben."] },
+            ],
+            why: "Prävention Schulterimpingement — oft vernachlässigt, wichtig wenn du viel drückst."
+          },
+        ]
+      },
+      {
+        label: "Push",
+        exercises: [
+          {
+            id: "press",
+            trackReps: true,
+            sets: 4, reps: "8–10", rest: 90,
+            muscles: "Brustmuskel, vordere Schulter, Trizeps",
+            variants: [
+              { tier: "bw", name: "Push-Ups (Fußerhöht)", emoji: "🤸", cues: ["Füße auf Stuhl/Sofa für mehr Pec-Fokus.", "Schulterblätter zusammen, Körper gerade.", "Tief — Brust berührt fast den Boden.", "Auf dem Weg hoch: als ob du den Boden auseinanderdrückst."] },
+              { tier: "dumbbell", name: "Dumbbell Bench Press", emoji: "💪", cues: ["Schulterblätter zusammenziehen und eindrücken.", "Hanteln berühren sich oben fast.", "Kontrolliert senken — 2 Sek runter."] },
+              { tier: "gym", name: "Barbell Bench Press", emoji: "🏋️", cues: ["Schulterblätter retrahieren und deprimieren.", "Stange über Brustzentrum.", "Füße flach am Boden.", "Kein Hohlrücken übertreiben."] },
+            ]
+          },
+          {
+            id: "overhead",
+            trackReps: true,
+            sets: 3, reps: "10–12", rest: 75,
+            muscles: "Schulter (anterior/medial), Trizeps, obere Trapezmuskeln",
+            variants: [
+              { tier: "bw", name: "Pike Push-Up", emoji: "🔺", cues: ["Umgekehrtes V — Hüfte hoch.", "Kopf zwischen die Arme senken.", "Schultern, nicht Trizeps — Ellenbogen nach außen."] },
+              { tier: "dumbbell", name: "DB Overhead Press (sitzend)", emoji: "🏋️", cues: ["Neutrale Lendenkurve, kein Hohlrücken.", "Hanteln auf Schulterhöhe starten.", "Oben: Arme fast gestreckt, kein Einrasten."] },
+              { tier: "gym", name: "Barbell OHP / Maschinen-Press", emoji: "⚡", cues: ["Stange auf Schlüsselbeinoberkante.", "Kopf zurück beim Hochdrücken.", "Stange in gerader Linie über Mittelfuß."] },
+            ]
+          },
+          {
+            id: "triceps",
+            trackReps: true,
+            sets: 3, reps: "12", rest: 60,
+            muscles: "Trizeps",
+            variants: [
+              { tier: "bw", name: "Diamond Push-Up", emoji: "💎", cues: ["Hände eng, Daumen und Zeigefinger bilden Dreieck.", "Ellenbogen nah am Körper.", "Trizeps, nicht Brust — Körper bleibt gerade."] },
+              { tier: "dumbbell", name: "DB Overhead Trizeps", emoji: "🏋️", cues: ["Eine Hantel über dem Kopf, beide Hände.", "Ellenbogen nah am Kopf.", "Nur Unterarme bewegen sich."] },
+              { tier: "gym", name: "Kabel-Trizeps-Extension", emoji: "🔧", cues: ["Seil oder Stange, von oben.", "Ellenbogen fixiert, nur Unterarme.", "Volle Streckung unten."] },
+            ]
+          },
+        ]
+      },
+      {
+        label: "Dehnen",
+        exercises: [
+          { id: "chest_stretch", trackReps: false, sets: null, reps: "60s", duration: 60, rest: null, muscles: "Brustmuskel, vordere Schulter",
+            variants: [{ tier: "bw", name: "Türrahmen-Stretch", emoji: "🚪", cues: ["Arm in Türrahmen, 90° Winkel.", "Körper vorwärts lehnen bis Dehnung spürbar.", "30s je Seite, 2 Positionen: niedrig + hoch."] }] },
+          { id: "lat_stretch", trackReps: false, sets: null, reps: "60s", duration: 60, rest: null, muscles: "Latissimus, Seite",
+            variants: [{ tier: "bw", name: "Lat-Seitdehnung", emoji: "🧘", cues: ["Arm über Kopf, zur Seite lehnen.", "Hüfte in die andere Richtung schieben.", "60s je Seite — tief atmen."] }] },
+          { id: "child_pose", trackReps: false, sets: null, reps: "60s", duration: 60, rest: null, muscles: "Latissimus, Erector spinae, LWS",
+            variants: [{ tier: "bw", name: "Child's Pose", emoji: "🙇", cues: ["Gesäß zu den Fersen, Arme weit nach vorne.", "Bei Ausatmung tiefer sinken.", "Variante: Arme seitlich für Lat-Dehnung."] }] },
+        ]
+      }
+    ]
+  },
+
+  lower: {
+    label: "Lower Body",
+    emoji: "🦵",
+    color: "#f97316",
+    colorDim: "#1a0800",
+    description: "Kraft + hintere Kette",
+    sections: [
+      {
+        label: "Posterior Chain",
+        exercises: [
+          {
+            id: "rdl",
+            trackReps: true,
+            sets: 4, reps: "8", rest: 150,
+            muscles: "Erector spinae, Ischiokruralmuskeln, Gesäß",
+            variants: [
+              { tier: "bw", name: "Good Mornings (Körpergewicht)", emoji: "🌅", cues: ["Hände am Hinterkopf oder verschränkt.", "Knie leicht gebeugt, fixiert.", "Aus der Hüfte nach vorne — kein Rundrücken.", "Nur bis Dehnung in den Ischio spürbar."] },
+              { tier: "dumbbell", name: "Dumbbell RDL", emoji: "🏋️", cues: ["Hanteln nah am Körper, Schulterblätter zusammen.", "Hüfte nach HINTEN schieben — nicht nach unten.", "Knie leicht gebeugt, fixiert.", "Tief bis Dehnung im hinteren Oberschenkel, dann zurück."], warning: "Kein Rundrücken. LWS unter Last in Flexion = das einzige echte Verletzungsrisiko." },
+              { tier: "gym", name: "Barbell RDL", emoji: "⚡", cues: ["Stange streift quasi die Oberschenkel.", "Schulterblätter zusammen und runter.", "Hüfte nach hinten schieben.", "Hochkommen: Hüfte vorwärts + Gesäß anspannen."], warning: "Kein Rundrücken — lieber weniger Gewicht." },
+            ],
+            why: "Beste Einzelübung für unteren Rücken und posteriore Kette."
+          },
+          {
+            id: "hyperext",
+            trackReps: true,
+            sets: 4, reps: "12–15", rest: 90,
+            muscles: "Erector spinae, Multifidus, Gesäß",
+            variants: [
+              { tier: "bw", name: "Superman Hold", emoji: "🦸", cues: ["Auf dem Bauch, Arme und Beine gestreckt.", "Brust und Oberschenkel gleichzeitig vom Boden heben.", "3 Sek halten, kontrolliert senken.", "Gesäß aktiv anspannen oben."] },
+              { tier: "dumbbell", name: "Reverse Hypers (Tisch)", emoji: "🔄", cues: ["Bauch auf Tischkante, Beine hängend.", "Beine heben bis Körperlinie — nicht überstrecken.", "Langsam senken."] },
+              { tier: "gym", name: "Hyperextensions (Bock)", emoji: "⬆️", cues: ["Hüfte an Polsterkante, Füße fixiert.", "Runter bis Dehnung, hoch bis Körpergerade.", "NICHT überstrecken.", "Oben 1 Sek halten, Gesäß anspannen."] },
+            ]
+          },
+          {
+            id: "hip_thrust",
+            trackReps: true,
+            sets: 3, reps: "12", rest: 90,
+            muscles: "Gesäß (maximale Aktivierung), Ischiokruralmuskeln",
+            variants: [
+              { tier: "bw", name: "Glute Bridge", emoji: "🌉", cues: ["Auf Rücken, Füße hüftbreit.", "Hüfte hoch bis Körpergerade.", "Oben: Gesäß hart anspannen, 2 Sek halten.", "Einbeinig für mehr Intensität."] },
+              { tier: "dumbbell", name: "Hip Thrust (Bank + Hantel)", emoji: "🏋️", cues: ["Schulterblätter auf Bankrand.", "Hantel auf Hüftbeuger (Polster nutzen).", "Hüfte hoch — Knie 90°.", "Gesäß oben maximal anspannen."] },
+              { tier: "gym", name: "Barbell Hip Thrust", emoji: "⚡", cues: ["Stange mit Pad auf Hüftbeugern.", "Hüfte explosiv hoch — dann kontrolliert senken.", "Blick geradeaus, nicht nach oben.", "Knie verfolgen Fußmittelzehe."] },
+            ],
+            why: "Größte Gesäß-Aktivierung aller Übungen — wichtig für Laufökonomie und Kniestabilität."
+          },
+        ]
+      },
+      {
+        label: "Quad / Stabilität",
+        exercises: [
+          {
+            id: "squat",
+            trackReps: true,
+            sets: 4, reps: "8–10", rest: 120,
+            muscles: "Quadrizeps, Gesäß, Kniestabilisatoren",
+            variants: [
+              { tier: "bw", name: "Bulgarian Split Squat", emoji: "🔀", cues: ["Hinterer Fuß auf Bank/Stuhl.", "Vorderer Fuß weit genug vor — Knie bleibt über Fußmittelzehe.", "Tief — hinteres Knie zur Matte.", "Kein seitliches Ausweichen des vorderen Knies."], warning: "Für Läufer: kein exzessives Volumen vor langem Lauf." },
+              { tier: "dumbbell", name: "Goblet Squat (DB)", emoji: "🏋️", cues: ["Hantel vertikal vor der Brust.", "Füße schulterbreit, leicht nach außen.", "Knie nach außen drücken beim Runtergehenken.", "Aufrechter Oberkörper — die Hantel hilft dabei."] },
+              { tier: "gym", name: "Barbell Back Squat", emoji: "⚡", cues: ["Stange auf hinteren Schultern (Low Bar) oder oberen Trapez (High Bar).", "Füße schulterbreit, Zehen 15–30° außen.", "Knie aktiv nach außen drücken.", "Tief — Hüftbeuger unter Kniehöhe wenn möglich."] },
+            ]
+          },
+          {
+            id: "birddog",
+            trackReps: true,
+            sets: 3, reps: "10/Seite", rest: 60,
+            muscles: "Multifidus, Transversus, Gesäß",
+            variants: [
+              { tier: "bw", name: "Bird Dog", emoji: "🐦", cues: ["Neutraler Rücken auf allen Vieren.", "Gegenüberliegender Arm + Bein gleichzeitig.", "Hüfte bleibt gerade — kein Kippen.", "3 Sek halten, Kontrolle > Tempo."] },
+            ]
+          },
+        ]
+      },
+      {
+        label: "Dehnen",
+        exercises: [
+          { id: "pigeon", trackReps: false, sets: null, reps: "90s/Seite", duration: 90, rest: null, muscles: "Piriformis, Hüfte",
+            variants: [{ tier: "bw", name: "Pigeon Pose", emoji: "🕊️", cues: ["Vorderes Knie quer, hinteres Bein gestreckt.", "Hüfte gerade — nicht kippen.", "Gesäß hinten anspannen → vertieft die Dehnung."], why: "Piriformis-Verspannung ist häufigste Quelle für als Rückenschmerz empfundene Beschwerden." }] },
+          { id: "hipflexor", trackReps: false, sets: null, reps: "60s/Seite", duration: 60, rest: null, muscles: "Iliopsoas, Rectus femoris",
+            variants: [{ tier: "bw", name: "Hip Flexor Stretch", emoji: "🦵", cues: ["Ausfallschritt, hinteres Knie am Boden.", "Hüfte nach VORNE schieben, nicht beugen.", "Gesäß hinten aktiv anspannen."], why: "Verkürzter Iliopsoas = Beckenkippung = LWS-Dauerspannung. Ursache, nicht Symptom." }] },
+          { id: "hamstring_floor", trackReps: false, sets: null, reps: "90s", duration: 90, rest: null, muscles: "Ischiokruralmuskeln",
+            variants: [{ tier: "bw", name: "Seated Forward Fold", emoji: "🧘", cues: ["Aus der Hüfte kippen — nicht aus dem Rücken runden.", "Handtuch um Fußballen wenn nötig.", "Jede Ausatmung: weiter vorne."] }] },
+          { id: "supine_twist", trackReps: false, sets: null, reps: "60s/Seite", duration: 60, rest: null, muscles: "Quadratus lumborum, Erector spinae",
+            variants: [{ tier: "bw", name: "Liegender Twist", emoji: "🔄", cues: ["Knie zur Seite fallen, Schultern am Boden.", "Arm zeigt in entgegengesetzte Richtung.", "Passiv dehnen — keine Kraft."] }] },
+        ]
+      }
+    ]
+  },
+
+  leg_runner: {
+    label: "Leg Day",
+    emoji: "🏃",
+    color: "#a78bfa",
+    colorDim: "#1a0a40",
+    description: "Läufer-spezifisch",
+    modes: [
+      { id: "prevention", label: "🛡️ Prävention & Mobilität", desc: "Kein schweres Lifting — Stabilität, Mobilität, Verletzungsprävention" },
+      { id: "strength", label: "⚡ Kraft", desc: "Squats, Hip Thrust, Wadenpower — Laufökonomie aufbauen" },
+    ],
+    sections_prevention: [
+      {
+        label: "Aktivierung & Stabilität",
+        exercises: [
+          { id: "glute_activation", trackReps: true, sets: 3, reps: "15", rest: 45, muscles: "Gesäß (medius + maximus)",
+            variants: [
+              { tier: "bw", name: "Clamshells", emoji: "🦪", cues: ["Seitlage, Hüfte leicht gebeugt.", "Knie öffnen wie Muschel — Füße zusammen.", "Hüfte bleibt stabil, nur Gesäß arbeitet.", "Langsam und kontrolliert."] },
+              { tier: "bw", name: "Banded Clamshells", emoji: "🪢", cues: ["Band über Knie.", "Gleicher Bewegung wie Clamshells.", "Band gibt Widerstand — Gesäß muss aktiv arbeiten."] },
+            ],
+            why: "Schwacher Gluteus medius ist Hauptursache für Läuferknie und IT-Band-Syndrom." },
+          { id: "single_leg_deadlift", trackReps: true, sets: 3, reps: "8/Seite", rest: 60, muscles: "Gesäß, Ischio, Gleichgewicht",
+            variants: [
+              { tier: "bw", name: "Single Leg Deadlift (kein Gewicht)", emoji: "🧍", cues: ["Standbein leicht gebeugt.", "Oberkörper und Spielbein gleichzeitig — T-Form.", "Hüfte gerade, kein Rotieren.", "Langsam — Gleichgewicht > Geschwindigkeit."] },
+              { tier: "dumbbell", name: "Single Leg RDL (Hantel)", emoji: "🏋️", cues: ["Hantel in der gegenüberliegenden Hand.", "Gleicher Bewegungsablauf.", "Nur bis Gleichgewicht stabil ist."] },
+            ],
+            why: "Einseitige Übungen spiegeln den Laufschritt — entscheidend für Knie- und Knöchelstabilität." },
+          { id: "lateral_band_walk", trackReps: true, sets: 3, reps: "15/Seite", rest: 45, muscles: "Gluteus medius, Hüftabduktoren",
+            variants: [
+              { tier: "bw", name: "Lateral Walk (kein Band)", emoji: "↔️", cues: ["Schulterbreiter Stand, leicht in die Knie.", "Seitwärts gehen, Knie zeigen nach außen.", "Kein Zusammenklappen der Knie."] },
+              { tier: "bw", name: "Banded Lateral Walk", emoji: "🪢", cues: ["Band über Knie oder Fußgelenke.", "Schulterbreiter Stand, halbhocke.", "Seitwärts — Band gespannt halten.", "Füße zeigen geradeaus."] },
+            ] },
+          { id: "calf_raise_prev", trackReps: true, sets: 3, reps: "20", rest: 45, muscles: "Gastrocnemius, Soleus — Achillessehne",
+            variants: [
+              { tier: "bw", name: "Calf Raise (Treppenstufe)", emoji: "⬆️", cues: ["Fußballen auf Stufenkante, Ferse hängt.", "Voll runter (Dehnung) — voll hoch.", "Langsam — 3 Sek runter für exzentrischen Effekt.", "Einbeinig für mehr Intensität."], why: "Exzentrisches Wadentraining = bewährteste Prävention für Achillessehnenbeschwerden." },
+            ] },
+        ]
+      },
+      {
+        label: "Mobilität",
+        exercises: [
+          { id: "ankle_mobility", trackReps: false, sets: null, reps: "2 min", duration: 120, rest: null, muscles: "Sprunggelenk, Achillessehne",
+            variants: [{ tier: "bw", name: "Ankle Circles + Dorsiflexion", emoji: "🔄", cues: ["Ankle Circles: 10× je Richtung je Fuß.", "Dorsiflexion: Knie zur Wand, Fuß flach — Knie so weit wie möglich vor.", "Engste Stelle beim Laufen = Sprunggelenkmobilität."] }] },
+          { id: "hip_90_90", trackReps: false, sets: null, reps: "90s/Seite", duration: 90, rest: null, muscles: "Hüftrotation innen + außen",
+            variants: [{ tier: "bw", name: "90/90 Hip Stretch", emoji: "🧎", cues: ["Auf Boden: beide Knie in 90° — eines vor, eines seitlich.", "Aufrecht sitzen, Oberkörper leicht vor.", "Seite wechseln ohne Hände abzustützen wenn möglich."], why: "Hüftrotationsdefizit kompensiert sich in Knie und LWS — sehr häufig bei Läufern." }] },
+          { id: "it_band_roll", trackReps: false, sets: null, reps: "90s/Seite", duration: 90, rest: null, muscles: "IT-Band, TFL",
+            variants: [{ tier: "bw", name: "Foam Roll IT-Band", emoji: "🫙", cues: ["Seitlage, Außenseite Oberschenkel auf Rolle.", "Langsam von Hüfte bis Knie.", "An steifen Stellen 5–10s verweilen.", "Schmerz = normal, aber kein Quetschen des Knies."] }] },
+          { id: "pigeon_runner", trackReps: false, sets: null, reps: "2 min/Seite", duration: 120, rest: null, muscles: "Piriformis, Gesäß, Hüftbeuger",
+            variants: [{ tier: "bw", name: "Pigeon Pose (lang)", emoji: "🕊️", cues: ["Länger als normal — 2 Min je Seite.", "Aktiv entspannen, nicht drücken.", "Tief atmen, Gesäß sinken lassen."] }] },
+        ]
+      }
+    ],
+    sections_strength: [
+      {
+        label: "Kraft — Laufökonomie",
+        exercises: [
+          { id: "squat_runner", trackReps: true, sets: 3, reps: "6–8", rest: 120, muscles: "Quadrizeps, Gesäß",
+            variants: [
+              { tier: "bw", name: "Bulgarian Split Squat", emoji: "🔀", cues: ["Hinterer Fuß auf Bank.", "Vorderer Fuß weit genug — Knie über Fußzehe.", "Tief gehen.", "Für Läufer: 3 Sets maximal — kein Overvolume vor Lauftagen."], warning: "Nicht am Tag vor einem langen Lauf." },
+              { tier: "dumbbell", name: "DB Split Squat", emoji: "🏋️", cues: ["Hanteln an den Seiten.", "Gleiche Mechanik wie BSS.", "Kontrolliert — kein Schwung."] },
+              { tier: "gym", name: "Barbell Back Squat (moderat)", emoji: "⚡", cues: ["3 Sets, nicht 5 — du bist Läufer, kein Powerlifter.", "60–70% des Max.", "Volle Tiefe wenn Mobilität erlaubt."] },
+            ] },
+          { id: "hip_thrust_runner", trackReps: true, sets: 4, reps: "10–12", rest: 90, muscles: "Gesäß maximal",
+            variants: [
+              { tier: "bw", name: "Single Leg Glute Bridge", emoji: "🌉", cues: ["Ein Bein gestreckt, anderes gebeugt.", "Hüfte hoch — Körpergerade.", "Gesäß oben 2 Sek halten.", "20 Wdh. je Seite."] },
+              { tier: "dumbbell", name: "Hip Thrust (Bank + Hantel)", emoji: "🏋️", cues: ["Bank hinter dir, Hantel auf Hüftbeuger.", "Explosiv hoch — kontrolliert runter.", "Starkes Gesäß = schnellere Schrittfrequenz."] },
+              { tier: "gym", name: "Barbell Hip Thrust", emoji: "⚡", cues: ["Hauptübung für Läufer-Kraft.", "Progessiv mehr Gewicht über Wochen.", "Oben: Becken neutral — nicht überstrecken."] },
+            ],
+            why: "Gesäßkraft ist der stärkste Prädiktor für Laufleistung und Verletzungsresistenz." },
+          { id: "nordic_curl", trackReps: true, sets: 3, reps: "5–8", rest: 90, muscles: "Ischiokruralmuskeln (exzentrisch)",
+            variants: [
+              { tier: "bw", name: "Nordic Curl", emoji: "🏋️", cues: ["Füße fixiert (Partner, Bank), knieend.", "So langsam wie möglich nach vorne fallen.", "Hände fangen auf — dann zurück.", "Härteste Ischio-Übung. Start: nur exzentrischer Teil."], warning: "Nur 3–5 Wiederholungen am Anfang. DOMS garantiert — nicht vor Lauftagen." },
+              { tier: "dumbbell", name: "Leg Curl (liegend, Hantel)", emoji: "🦵", cues: ["Auf Bauch, Hantel zwischen Füßen.", "Knie beugen bis 90°.", "Langsam strecken — Exzentrik betonen."] },
+              { tier: "gym", name: "Lying Leg Curl", emoji: "🔧", cues: ["Volle Streckung unten.", "Langsam zurück — 3 Sek exzentrisch.", "Ischio-Verletzungen sind Läufer-Hauptrisiko #1."] },
+            ],
+            why: "Ischiokrural-Verletzungen sind die häufigste Laufsportverletzung. Nordic Curls reduzieren Risiko um ~50%." },
+          { id: "calf_strength", trackReps: true, sets: 4, reps: "15–20", rest: 60, muscles: "Gastrocnemius, Soleus, Achillessehne",
+            variants: [
+              { tier: "bw", name: "Einbeinige Calf Raises (Stufe)", emoji: "⬆️", cues: ["Fußballen auf Stufe, voll runter bis Dehnung.", "Voll hoch bis Zehenspitze.", "4 Sek runter — exzentrisch.", "Wadenmuskel = 70–80% der Stoßdämpfung beim Laufen."] },
+              { tier: "dumbbell", name: "Calf Raise + Hantel", emoji: "🏋️", cues: ["Hantel in einer Hand, andere hält Balance.", "Gleicher Ablauf wie Einbeinig.", "Progressiv — schwerer als Körpergewicht." ] },
+              { tier: "gym", name: "Standing / Seated Calf Raise", emoji: "⚡", cues: ["Standing: Gastrocnemius.", "Seated (Knie gebeugt): Soleus.", "Beide trainieren für maximale Prävention."] },
+            ] },
+        ]
+      },
+      {
+        label: "Dehnen Post-Workout",
+        exercises: [
+          { id: "calf_stretch", trackReps: false, sets: null, reps: "60s/Seite", duration: 60, rest: null, muscles: "Gastrocnemius, Achillessehne",
+            variants: [{ tier: "bw", name: "Waden-Stretch (Wand)", emoji: "🧱", cues: ["Vorderer Fuß nah an Wand, hinterer gestreckt.", "Ferse am Boden, Knie gestreckt = Gastrocnemius.", "Knie leicht gebeugt = Soleus + Achillessehne.", "60s je Position je Seite."] }] },
+          { id: "quad_stretch", trackReps: false, sets: null, reps: "60s/Seite", duration: 60, rest: null, muscles: "Quadrizeps, Hüftbeuger",
+            variants: [{ tier: "bw", name: "Quad Stretch (liegend)", emoji: "🦵", cues: ["Seitlage, unteres Knie gebeugt.", "Ferse zum Gesäß ziehen.", "Hüfte gestreckt — nicht nach vorne kippen.", "Tiefer: Becken aktiv nach hinten kippen."] }] },
+          { id: "hamstring_runner", trackReps: false, sets: null, reps: "90s/Seite", duration: 90, rest: null, muscles: "Ischiokruralmuskeln",
+            variants: [{ tier: "bw", name: "Liegender Hamstring Stretch", emoji: "🧘", cues: ["Auf Rücken, Bein hoch — Handtuch um Fußballen.", "Bein gestreckt halten, sanft zu dir ziehen.", "Kein Schwingen — statisch.", "Wichtig nach Nordic Curls."] }] },
+          { id: "pigeon_post", trackReps: false, sets: null, reps: "90s/Seite", duration: 90, rest: null, muscles: "Piriformis, Gesäß",
+            variants: [{ tier: "bw", name: "Pigeon Pose", emoji: "🕊️", cues: ["Vorderes Knie quer.", "Gesäß sinken lassen.", "2 Min je Seite nach hartem Workout."] }] },
+        ]
+      }
+    ]
+  }
+};
+
+const ACHIEVEMENTS = [
+  { id: "first", icon: "🎯", title: "Erster Schritt", desc: "Erstes Workout gespeichert", check: s => s.totalWorkouts >= 1 },
+  { id: "streak3", icon: "🔥", title: "On Fire", desc: "3 Workouts in Folge", check: s => s.streak >= 3 },
+  { id: "streak7", icon: "🌋", title: "Unaufhaltsam", desc: "7 Workouts in Folge", check: s => s.streak >= 7 },
+  { id: "streak14", icon: "💎", title: "Zwei Wochen", desc: "14 Workouts in Folge", check: s => s.streak >= 14 },
+  { id: "pullup50", icon: "💪", title: "50 Klimmzüge", desc: "50 Lat-Reps gesamt", check: s => (s.exTotals?.lat_pull||0) >= 50 },
+  { id: "pullup100", icon: "👑", title: "100 Klimmzüge!", desc: "Die magische Marke", check: s => (s.exTotals?.lat_pull||0) >= 100 },
+  { id: "pullup250", icon: "🏆", title: "250 Klimmzüge", desc: "Elite Tier", check: s => (s.exTotals?.lat_pull||0) >= 250 },
+  { id: "pullup500", icon: "🦍", title: "500 Klimmzüge", desc: "Legendär", check: s => (s.exTotals?.lat_pull||0) >= 500 },
+  { id: "vol5k", icon: "⚡", title: "5.000 kg", desc: "5t Gesamtvolumen", check: s => s.totalVolume >= 5000 },
+  { id: "vol20k", icon: "🌊", title: "20.000 kg", desc: "20t Gesamtvolumen", check: s => s.totalVolume >= 20000 },
+  { id: "workouts10", icon: "🗓️", title: "10 Workouts", desc: "10 Workouts absolviert", check: s => s.totalWorkouts >= 10 },
+  { id: "workouts30", icon: "🥇", title: "30 Workouts", desc: "30 Workouts absolviert", check: s => s.totalWorkouts >= 30 },
+  { id: "all_types", icon: "🎭", title: "Vollständig", desc: "Alle 3 Workout-Typen trainiert", check: s => s.workoutTypes && Object.keys(s.workoutTypes).length >= 3 },
+  { id: "runner_strength", icon: "🏃", title: "Läufer-Kraft", desc: "5 Leg Day Workouts", check: s => (s.workoutTypes?.leg_runner||0) >= 5 },
+  { id: "pr_rdl", icon: "📈", title: "RDL-PR", desc: "Neuer Persönlicher Rekord beim RDL", check: s => (s.prs?.rdl||0) > 0 },
+];
+
+// ─── COMPONENTS ──────────────────────────────────────────────────────────────
+function Toast({ items }) {
+  return (
+    <div style={{ position:"fixed", top:12, left:12, right:12, zIndex:9999, display:"flex", flexDirection:"column", gap:8, pointerEvents:"none", maxWidth:420, margin:"0 auto" }}>
+      {items.map(t => (
+        <div key={t.id} style={{ background: t.type==="milestone"||t.type==="achievement" ? "linear-gradient(135deg,#7c3aed,#db2777)" : "#1e293b", border:"1px solid rgba(255,255,255,0.1)", borderRadius:12, padding:"10px 14px", boxShadow:"0 8px 32px rgba(0,0,0,0.5)", animation:"slideIn 0.3s ease" }}>
+          <div style={{ fontWeight:700, fontSize:14 }}>{t.icon} {t.title}</div>
+          {t.desc && <div style={{ fontSize:12, color:"rgba(255,255,255,0.65)", marginTop:2 }}>{t.desc}</div>}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function CircleTimer({ total, remaining, color }) {
+  const r=38, c=2*Math.PI*r, offset=c*(1-(total>0?remaining/total:0)), col=remaining<=10?"#ef4444":color;
+  return (
+    <svg width="92" height="92" viewBox="0 0 92 92">
+      <circle cx="46" cy="46" r={r} fill="none" stroke="#1e293b" strokeWidth="6"/>
+      <circle cx="46" cy="46" r={r} fill="none" stroke={col} strokeWidth="6" strokeLinecap="round"
+        strokeDasharray={c} strokeDashoffset={offset} transform="rotate(-90 46 46)"
+        style={{transition:"stroke-dashoffset 1s linear, stroke 0.3s"}}/>
+      <text x="46" y="51" textAnchor="middle" fill={col} fontSize="17" fontWeight="800" fontFamily="monospace">{formatTime(remaining)}</text>
+    </svg>
+  );
+}
+
+function MiniBar({ value, max, color }) {
+  return <div style={{ height:4, background:"#1e293b", borderRadius:2, marginTop:5 }}><div style={{ height:"100%", width:`${Math.min(100,(value/max)*100)}%`, background:color, borderRadius:2, transition:"width 0.6s" }}/></div>;
+}
+
+// ─── MAIN ─────────────────────────────────────────────────────────────────────
+function App() {
+  const [view, setView] = useState("home");
+  const [stats, setStats] = useState(null);
+  const [history, setHistory] = useState([]);
+  const [achievements, setAchievements] = useState({});
+  const [toasts, setToasts] = useState([]);
+  const toastRef = useRef(0);
+
+  // Workout session state
+  const [activeWorkout, setActiveWorkout] = useState(null); // workout key
+  const [legMode, setLegMode] = useState(null); // "prevention" | "strength"
+  const [equipment, setEquipment] = useState("gym"); // "bw" | "dumbbell" | "gym"
+  const [variantOverrides, setVariantOverrides] = useState({}); // exId -> variantIndex override
+  const [completedSets, setCompletedSets] = useState({});
+  const [weights, setWeights] = useState({});
+  const [weightInput, setWeightInput] = useState({});
+  const [openEx, setOpenEx] = useState(null);
+  const [timerState, setTimerState] = useState(null); // {id, total, remaining, running}
+  const [sessionStarted, setSessionStarted] = useState(false);
+  const [sessionSaved, setSessionSaved] = useState(false);
+  const [celebration, setCelebration] = useState(null);
+  const [tooltip, setTooltip] = useState(null);
+  const [user, setUser] = useState(null);
+  const [authMode, setAuthMode] = useState("login"); // "login" | "register"
+  const [authEmail, setAuthEmail] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
+  const [authLoading, setAuthLoading] = useState(false);
+  const [authError, setAuthError] = useState("");
+  const [syncing, setSyncing] = useState(false);
+
+  const timerRef = useRef(null);
+
+  // Auto-login: restore + refresh session on mount
+  useEffect(() => {
+    (async () => {
+      let session = getSession();
+      if (session?.refresh_token) {
+        const exp = session.expires_at || 0;
+        if (Date.now() / 1000 > exp - 300) session = await refreshSession();
+      }
+      if (session?.user) {
+        setUser(session.user);
+        setSyncing(true);
+        const cloud = await loadCloud(session.user.id);
+        setSyncing(false);
+        setStats(cloud?.s || { totalWorkouts:0, totalSets:0, totalVolume:0, totalXP:0, streak:0, lastDate:null, exTotals:{}, prs:{}, workoutTypes:{} });
+        setHistory(cloud?.h || []);
+        setAchievements(cloud?.a || {});
+      } else {
+        setStats(undefined); // undefined = not logged in
+      }
+    })();
+  }, []);
+
+  const handleAuth = async () => {
+    if (!authEmail || !authPassword) return;
+    setAuthLoading(true); setAuthError("");
+    const result = authMode === "login"
+      ? await signInPassword(authEmail, authPassword)
+      : await signUpPassword(authEmail, authPassword);
+    setAuthLoading(false);
+    if (result.ok && result.data?.user) {
+      setUser(result.data.user);
+      setSyncing(true);
+      const cloud = await loadCloud(result.data.user.id);
+      setSyncing(false);
+      setStats(cloud?.s || { totalWorkouts:0, totalSets:0, totalVolume:0, totalXP:0, streak:0, lastDate:null, exTotals:{}, prs:{}, workoutTypes:{} });
+      setHistory(cloud?.h || []);
+      setAchievements(cloud?.a || {});
+    } else if (result.ok && result.needsConfirm) {
+      setAuthError("Konto erstellt — E-Mail bestätigen, dann einloggen.");
+    } else {
+      setAuthError(result.error || "Fehler. Nochmal versuchen.");
+    }
+  };
+
+  const handleSignOut = () => {
+    localStorage.removeItem("wt-session");
+    setUser(null); setStats(undefined); setHistory([]); setAchievements({});
+    setAuthEmail(""); setAuthPassword(""); setAuthError("");
+  };
+
+  useEffect(() => {
+    if (!timerState?.running) return;
+    timerRef.current = setInterval(() => {
+      setTimerState(ts => {
+        if (!ts || ts.remaining <= 1) { clearInterval(timerRef.current); return null; }
+        return { ...ts, remaining: ts.remaining - 1 };
+      });
+    }, 1000);
+    return () => clearInterval(timerRef.current);
+  }, [timerState?.running]);
+
+  const addToast = useCallback((t) => {
+    const id = ++toastRef.current;
+    setToasts(p => [...p, { ...t, id }]);
+    setTimeout(() => setToasts(p => p.filter(x => x.id !== id)), 3500);
+  }, []);
+
+  const startTimer = (id, secs) => {
+    clearInterval(timerRef.current);
+    setTimerState({ id, total: secs, remaining: secs, running: true });
+  };
+
+  const getVariant = (ex) => {
+    if (variantOverrides[ex.id] !== undefined) return ex.variants[variantOverrides[ex.id]] || ex.variants[0];
+    // Auto-pick best for equipment tier
+    const tierOrder = equipment === "gym" ? ["gym","dumbbell","bw"] : equipment === "dumbbell" ? ["dumbbell","bw","gym"] : ["bw","dumbbell","gym"];
+    for (const t of tierOrder) {
+      const v = ex.variants.find(v => v.tier === t);
+      if (v) return v;
+    }
+    return ex.variants[0];
+  };
+
+  const getSections = () => {
+    const w = WORKOUTS[activeWorkout];
+    if (!w) return [];
+    if (activeWorkout === "leg_runner") return legMode === "strength" ? w.sections_strength : w.sections_prevention;
+    return w.sections;
+  };
+
+  const logSet = (ex) => {
+    if (!sessionStarted) setSessionStarted(true);
+    const done = completedSets[ex.id] || 0;
+    if (done >= ex.sets) return;
+    const w = parseFloat(weightInput[ex.id] || "0") || 0;
+    const reps = parseInt(ex.reps) || 10;
+    const newDone = done + 1;
+    setCompletedSets(p => ({ ...p, [ex.id]: newDone }));
+    setWeights(p => ({ ...p, [`${ex.id}-${done}`]: w }));
+    if (newDone < ex.sets && ex.rest) startTimer(ex.id, ex.rest);
+    addToast({ icon:"⚡", title:`+10 XP`, desc:`Set ${newDone}/${ex.sets} — ${getVariant(ex).name}${w>0?` · ${w}kg`:""}`, type:"xp" });
+  };
+
+  const logStretch = (ex) => {
+    if (!sessionStarted) setSessionStarted(true);
+    setCompletedSets(p => ({ ...p, [ex.id]: 1 }));
+    if (ex.duration) startTimer(ex.id, ex.duration);
+    addToast({ icon:"🧘", title:`+5 XP`, desc:ex.variants[0].name, type:"xp" });
+  };
+
+  const saveSession = async () => {
+    if (sessionSaved || !sessionStarted) return;
+    const today = getTodayKey();
+    let sessionSets = 0, sessionVolume = 0, sessionReps = {};
+
+    getSections().forEach(sec => sec.exercises.forEach(ex => {
+      const done = completedSets[ex.id] || 0;
+      if (ex.trackReps && ex.sets) {
+        sessionSets += done;
+        const reps = parseInt(ex.reps) || 10;
+        sessionReps[ex.id] = (sessionReps[ex.id] || 0) + done * reps;
+        for (let i=0;i<done;i++) sessionVolume += (weights[`${ex.id}-${i}`]||0)*reps;
+      }
+    }));
+
+    const prevStats = { ...stats };
+    const newExTotals = { ...(stats.exTotals||{}) };
+    Object.keys(sessionReps).forEach(k => { newExTotals[k] = (newExTotals[k]||0) + sessionReps[k]; });
+
+    const newPRs = { ...(stats.prs||{}) };
+    let prXP = 0;
+    getSections().forEach(sec => sec.exercises.forEach(ex => {
+      if (ex.trackReps && ex.sets) {
+        const best = Math.max(0, ...Array.from({length:completedSets[ex.id]||0},(_,i)=>weights[`${ex.id}-${i}`]||0));
+        if (best > 0 && best > (newPRs[ex.id]||0)) {
+          newPRs[ex.id] = best; prXP += 100;
+          addToast({ icon:"📈", title:`PR: ${getVariant(ex).name}!`, desc:`${best}kg`, type:"achievement" });
+        }
+      }
+    }));
+
+    let newStreak = stats.streak||0;
+    const yesterday = new Date(); yesterday.setDate(yesterday.getDate()-1);
+    if (stats.lastDate === yesterday.toISOString().slice(0,10)) newStreak++;
+    else if (stats.lastDate !== today) newStreak = 1;
+
+    const sessionXP = sessionSets*10 + 50 + prXP;
+    const newTypes = { ...(stats.workoutTypes||{}) };
+    newTypes[activeWorkout] = (newTypes[activeWorkout]||0) + 1;
+
+    const newStats = { ...stats, totalWorkouts:(stats.totalWorkouts||0)+1, totalSets:(stats.totalSets||0)+sessionSets, totalVolume:(stats.totalVolume||0)+sessionVolume, totalXP:(stats.totalXP||0)+sessionXP, streak:newStreak, lastDate:today, exTotals:newExTotals, prs:newPRs, workoutTypes:newTypes };
+
+    // Achievements
+    let newAch = { ...achievements }; let achXP = 0;
+    ACHIEVEMENTS.forEach(a => {
+      if (!newAch[a.id] && a.check(newStats)) {
+        newAch[a.id] = { at: Date.now() }; achXP += 150;
+        setTimeout(() => addToast({ icon:a.icon, title:a.title, desc:a.desc, type:"achievement" }), 600);
+        if (a.id === "pullup100") { setTimeout(()=>setCelebration("100"),900); setTimeout(()=>setCelebration(null),4000); }
+      }
+    });
+    // Klimmzug milestones
+    [10,25,50,100,250,500].forEach(v => {
+      const prev = prevStats.exTotals?.lat_pull||0, cur = newStats.exTotals?.lat_pull||0;
+      if (prev < v && cur >= v) addToast({ icon:"🎯", title:`${v} Klimmzüge erreicht!`, desc:`Meilenstein: ${v} Reps gesamt`, type:"milestone" });
+    });
+
+    newStats.totalXP += achXP;
+    const rec = { date:today, type:activeWorkout, legMode, sets:sessionSets, volume:Math.round(sessionVolume), xp:sessionXP+achXP };
+    const newHistory = [rec, ...history].slice(0, 80);
+
+    if (user) {
+      setSyncing(true);
+      await saveCloud(user.id, newStats, newHistory, newAch);
+      setSyncing(false);
+    }
+    setStats(newStats); setHistory(newHistory); setAchievements(newAch);
+    setSessionSaved(true);
+    addToast({ icon:"💾", title:`Gespeichert! +${sessionXP+achXP} XP`, desc:`${sessionSets} Sets · ${Math.round(sessionVolume)}kg`, type:"xp" });
+    setTimeout(() => setView("dashboard"), 1400);
+  };
+
+  const startWorkout = (key) => {
+    setActiveWorkout(key);
+    setLegMode(null);
+    setCompletedSets({}); setWeights({}); setWeightInput({});
+    setOpenEx(null); setSessionStarted(false); setSessionSaved(false);
+    setVariantOverrides({});
+    clearInterval(timerRef.current); setTimerState(null);
+    setView("workout");
+  };
+
+  // Auth gate — show when no session found
+  if (!user && stats === undefined) return (
+    <div style={{background:"#0a0f1e",minHeight:"100vh",display:"flex",alignItems:"center",justifyContent:"center",fontFamily:"system-ui",padding:24}}>
+      <div style={{width:"100%",maxWidth:360}}>
+        <div style={{textAlign:"center",marginBottom:32}}>
+          <div style={{fontSize:44,marginBottom:8}}>💪</div>
+          <div style={{fontSize:22,fontWeight:800,color:"#e2e8f0"}}>Workout Tracker</div>
+          <div style={{fontSize:13,color:"#475569",marginTop:4}}>Simon’s persönliches Training</div>
+        </div>
+
+        {/* Mode toggle */}
+        <div style={{display:"flex",background:"#1e293b",borderRadius:10,padding:4,marginBottom:20}}>
+          {[["login","Einloggen"],["register","Registrieren"]].map(([m,l])=>(
+            <button key={m} onClick={()=>{setAuthMode(m);setAuthError("");}} style={{flex:1,padding:"8px 0",border:"none",borderRadius:8,background:authMode===m?"#334155":"transparent",color:authMode===m?"#e2e8f0":"#475569",fontWeight:600,fontSize:13,cursor:"pointer",transition:"all 0.2s"}}>
+              {l}
+            </button>
+          ))}
+        </div>
+
+        <div style={{fontSize:11,color:"#475569",letterSpacing:2,textTransform:"uppercase",marginBottom:6}}>E-Mail</div>
+        <input type="email" placeholder="deine@email.de" value={authEmail}
+          onChange={e=>setAuthEmail(e.target.value)}
+          onKeyDown={e=>e.key==="Enter"&&document.getElementById("pw-input")?.focus()}
+          style={{width:"100%",background:"#1e293b",border:"1px solid #334155",borderRadius:10,padding:"11px 14px",color:"#e2e8f0",fontSize:15,outline:"none",marginBottom:10}}
+        />
+        <div style={{fontSize:11,color:"#475569",letterSpacing:2,textTransform:"uppercase",marginBottom:6}}>Passwort</div>
+        <input id="pw-input" type="password" placeholder="••••••••" value={authPassword}
+          onChange={e=>setAuthPassword(e.target.value)}
+          onKeyDown={e=>e.key==="Enter"&&handleAuth()}
+          style={{width:"100%",background:"#1e293b",border:"1px solid #334155",borderRadius:10,padding:"11px 14px",color:"#e2e8f0",fontSize:15,outline:"none",marginBottom:12}}
+        />
+        {authError&&<div style={{color:authError.includes("erstellt")?"#34d399":"#f87171",fontSize:12,marginBottom:10,lineHeight:1.5}}>{authError}</div>}
+        <button onClick={handleAuth} disabled={authLoading||!authEmail||!authPassword}
+          style={{width:"100%",background:authLoading||!authEmail||!authPassword?"#1e293b":"linear-gradient(135deg,#0891b2,#7c3aed)",color:authLoading||!authEmail||!authPassword?"#475569":"#fff",border:"none",borderRadius:10,padding:"13px 0",fontSize:15,fontWeight:700,cursor:authLoading?"default":"pointer"}}>
+          {authLoading?"…":authMode==="login"?"Einloggen →":"Konto erstellen →"}
+        </button>
+        <div style={{fontSize:11,color:"#334155",textAlign:"center",marginTop:14}}>Session bleibt gespeichert — kein erneutes Login nötig</div>
+      </div>
+    </div>
+  );
+
+  // Loading (session found, data fetching)
+  if (!user && stats === null) return (
+    <div style={{background:"#0a0f1e",minHeight:"100vh",display:"flex",alignItems:"center",justifyContent:"center",color:"#475569",fontFamily:"system-ui"}}>Laden…</div>
+  );
+
+  if (!stats) return <div style={{background:"#0a0f1e",minHeight:"100vh",display:"flex",alignItems:"center",justifyContent:"center",color:"#475569",fontFamily:"system-ui"}}>Laden…</div>;
+
+  const lvl = getLevelInfo(stats.totalXP||0);
+  const wData = activeWorkout ? WORKOUTS[activeWorkout] : null;
+  const wColor = wData?.color || "#22d3ee";
+  const sections = getSections();
+  const allExercises = sections.flatMap(s => s.exercises);
+  const totalSetsAll = allExercises.filter(e=>e.trackReps&&e.sets).reduce((a,e)=>a+e.sets,0);
+  const doneSetsAll = allExercises.filter(e=>e.trackReps&&e.sets).reduce((a,e)=>a+(completedSets[e.id]||0),0);
+
+  return (
+    <div style={{minHeight:"100vh",background:"#0a0f1e",color:"#e2e8f0",fontFamily:"'Inter',system-ui,sans-serif",maxWidth:680,margin:"0 auto"}}>
+      <style>{`
+        @keyframes slideIn{from{transform:translateY(-16px);opacity:0}to{transform:translateY(0);opacity:1}}
+        @keyframes pop{0%{transform:scale(0.4);opacity:0}60%{transform:scale(1.2)}100%{transform:scale(1);opacity:1}}
+        @keyframes confetti{0%{transform:translateY(0) rotate(0);opacity:1}100%{transform:translateY(70px) rotate(720deg);opacity:0}}
+        *{box-sizing:border-box}
+        input[type=number]{-moz-appearance:textfield}
+        input[type=number]::-webkit-outer-spin-button,input[type=number]::-webkit-inner-spin-button{-webkit-appearance:none}
+        button:active{transform:scale(0.97)}
+      `}</style>
+
+      <Toast items={toasts}/>
+
+      {celebration === "100" && (
+        <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.88)",zIndex:9998,display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center"}}>
+          <div style={{fontSize:80,animation:"pop 0.5s ease"}}>👑</div>
+          <div style={{fontSize:26,fontWeight:800,marginTop:16,textAlign:"center"}}>100 Klimmzüge!</div>
+          <div style={{color:"#a78bfa",fontSize:15,marginTop:8}}>Das ist eine echte Leistung.</div>
+          <div style={{display:"flex",gap:14,marginTop:20}}>
+            {"🎉⚡💪🏆🔥✨".split("").filter((_,i)=>i%2===0).map((e,i)=>(
+              <div key={i} style={{fontSize:26,animation:`confetti 1.5s ease ${i*0.2}s forwards`}}>{e}</div>
+            ))}
+          </div>
+          <button onClick={()=>setCelebration(null)} style={{marginTop:30,background:"#1e293b",color:"#94a3b8",border:"1px solid #334155",borderRadius:10,padding:"8px 20px",fontSize:13,cursor:"pointer"}}>Schließen</button>
+        </div>
+      )}
+
+      {/* ── TOP BAR ── */}
+      <div style={{background:"#0f172a",borderBottom:"1px solid #1e293b",padding:"12px 16px",position:"sticky",top:0,zIndex:100}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+          <div style={{cursor:"pointer"}} onClick={()=>setView("home")}>
+            <div style={{fontSize:10,letterSpacing:3,color:"#334155",textTransform:"uppercase"}}>Simon's Workout</div>
+            <div style={{display:"flex",alignItems:"center",gap:8,marginTop:2}}>
+              <span style={{fontSize:12,color:"#a78bfa",fontWeight:700}}>Lv.{lvl.level}</span>
+              <div style={{width:70,height:3,background:"#1e293b",borderRadius:2}}>
+                <div style={{height:"100%",width:`${lvl.progress*100}%`,background:"linear-gradient(90deg,#7c3aed,#a78bfa)",borderRadius:2,transition:"width 0.5s"}}/>
+              </div>
+              <span style={{fontSize:10,color:"#334155"}}>{lvl.xpInLevel}/500</span>
+            </div>
+          </div>
+          <div style={{display:"flex",gap:8,alignItems:"center"}}>
+            {syncing&&<span style={{fontSize:10,color:"#334155",animation:"pulse 1.5s infinite"}}>☁️ sync…</span>}
+            {stats.streak>0&&<span style={{fontSize:13,fontWeight:700,color:"#f97316"}}>🔥{stats.streak}</span>}
+            <span style={{fontSize:12,color:"#475569"}}>#{stats.totalWorkouts}</span>
+            <button onClick={handleSignOut} style={{background:"transparent",border:"none",color:"#334155",fontSize:11,cursor:"pointer",padding:"2px 4px"}}>↩</button>
+          </div>
+        </div>
+      </div>
+
+      {/* ── NAV ── */}
+      <div style={{display:"flex",background:"#0f172a",borderBottom:"1px solid #1e293b"}}>
+        {[["home","🏠","Home"],["workout","💪","Training"],["dashboard","📊","Stats"],["achievements","🏆","Erfolge"]].map(([v,icon,label])=>(
+          <button key={v} onClick={()=>setView(v)} style={{flex:1,padding:"9px 2px",border:"none",background:"transparent",cursor:"pointer",fontSize:11,fontWeight:600,color:view===v?wColor:"#475569",borderBottom:view===v?`2px solid ${wColor}`:"2px solid transparent",transition:"all 0.2s"}}>
+            {icon}<br/><span style={{fontSize:9,letterSpacing:0.5}}>{label}</span>
+          </button>
+        ))}
+      </div>
+
+      <div style={{padding:"16px"}}>
+
+        {/* ── HOME ── */}
+        {view === "home" && (
+          <>
+            <div style={{marginBottom:24}}>
+              <div style={{fontSize:20,fontWeight:800,marginBottom:4}}>Workout wählen</div>
+              <div style={{fontSize:12,color:"#475569"}}>Alle Daten werden automatisch gespeichert.</div>
+            </div>
+            <div style={{display:"flex",flexDirection:"column",gap:12,marginBottom:24}}>
+              {Object.entries(WORKOUTS).map(([key,w])=>{
+                const count = stats.workoutTypes?.[key]||0;
+                return (
+                  <button key={key} onClick={()=>startWorkout(key)} style={{background:"#1e293b",border:`1px solid ${w.color}33`,borderRadius:16,padding:"18px 20px",cursor:"pointer",textAlign:"left",transition:"all 0.2s"}}>
+                    <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+                      <div>
+                        <div style={{fontSize:22,marginBottom:4}}>{w.emoji}</div>
+                        <div style={{fontSize:17,fontWeight:700,color:w.color}}>{w.label}</div>
+                        <div style={{fontSize:12,color:"#64748b",marginTop:2}}>{w.description}</div>
+                      </div>
+                      <div style={{textAlign:"right"}}>
+                        {count>0&&<div style={{fontSize:12,color:"#475569"}}>{count}× absolviert</div>}
+                        <div style={{fontSize:22,marginTop:4}}>→</div>
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+            {/* Quick stats */}
+            <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:8}}>
+              {[["Workouts",stats.totalWorkouts,"#22d3ee"],["Streak",`${stats.streak}🔥`,"#f97316"],["Level",`Lv.${lvl.level}`,"#a78bfa"]].map(([l,v,c])=>(
+                <div key={l} style={{background:"#1e293b",borderRadius:10,padding:"12px",border:"1px solid #334155",textAlign:"center"}}>
+                  <div style={{fontSize:9,color:"#475569",letterSpacing:2,textTransform:"uppercase",marginBottom:3}}>{l}</div>
+                  <div style={{fontSize:20,fontWeight:800,color:c}}>{v}</div>
+                </div>
+              ))}
+            </div>
+          </>
+        )}
+
+        {/* ── WORKOUT ── */}
+        {view === "workout" && wData && (
+          <>
+            {/* Leg mode picker */}
+            {activeWorkout === "leg_runner" && !legMode && (
+              <div style={{marginBottom:20}}>
+                <div style={{fontSize:14,fontWeight:700,marginBottom:12,color:"#a78bfa"}}>Welchen Modus heute?</div>
+                {wData.modes.map(m=>(
+                  <button key={m.id} onClick={()=>setLegMode(m.id)} style={{display:"block",width:"100%",background:"#1e293b",border:"1px solid #a78bfa33",borderRadius:12,padding:"14px 16px",cursor:"pointer",textAlign:"left",marginBottom:10}}>
+                    <div style={{fontSize:15,fontWeight:700}}>{m.label}</div>
+                    <div style={{fontSize:12,color:"#64748b",marginTop:3}}>{m.desc}</div>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {(activeWorkout !== "leg_runner" || legMode) && (
+              <>
+                {/* Equipment + Header */}
+                <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:12}}>
+                  <div>
+                    <div style={{fontSize:10,color:"#475569",letterSpacing:2,textTransform:"uppercase"}}>
+                      {wData.emoji} {wData.label} {activeWorkout==="leg_runner"&&legMode&&`— ${legMode==="strength"?"Kraft":"Prävention"}`}
+                    </div>
+                    <div style={{fontSize:13,color:wColor,fontWeight:700,marginTop:2}}>{doneSetsAll}/{totalSetsAll} Sets</div>
+                  </div>
+                  <div style={{display:"flex",gap:6}}>
+                    {[["bw","🤸","KG"],["dumbbell","🏠","Home"],["gym","🏋️","Gym"]].map(([t,icon,label])=>(
+                      <button key={t} onClick={()=>setEquipment(t)} style={{background:equipment===t?wColor+"22":"#1e293b",border:`1px solid ${equipment===t?wColor:"#334155"}`,borderRadius:8,padding:"5px 8px",cursor:"pointer",fontSize:10,color:equipment===t?wColor:"#64748b",fontWeight:600}}>
+                        {icon} {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Progress */}
+                <div style={{height:4,background:"#1e293b",borderRadius:2,marginBottom:16}}>
+                  <div style={{height:"100%",width:totalSetsAll>0?`${(doneSetsAll/totalSetsAll)*100}%`:"0%",background:`linear-gradient(90deg,${wColor}88,${wColor})`,borderRadius:2,transition:"width 0.4s"}}/>
+                </div>
+
+                {/* Timer overlay — centered on screen, tap anywhere to dismiss */}
+                {timerState && (
+                  <div onClick={()=>{clearInterval(timerRef.current);setTimerState(null);}} style={{position:"fixed",inset:0,zIndex:200,display:"flex",alignItems:"center",justifyContent:"center",background:"rgba(0,0,0,0.6)",backdropFilter:"blur(4px)",cursor:"pointer"}}>
+                    <div onClick={e=>e.stopPropagation()} style={{background:"#0f172a",border:`2px solid ${wColor}66`,borderRadius:24,padding:"32px 40px",textAlign:"center",boxShadow:"0 24px 64px rgba(0,0,0,0.7)",minWidth:240}}>
+                      <div style={{fontSize:11,letterSpacing:3,color:"#475569",textTransform:"uppercase",marginBottom:16}}>Pause</div>
+                      <CircleTimer total={timerState.total} remaining={timerState.remaining} color={wColor}/>
+                      <div style={{marginTop:20,display:"flex",gap:10,justifyContent:"center"}}>
+                        <button onClick={()=>setTimerState(ts=>ts?{...ts,running:!ts.running}:null)} style={{background:timerState.running?"#1e293b":wColor,color:timerState.running?"#e2e8f0":"#0a0f1e",border:"none",borderRadius:10,padding:"9px 20px",fontSize:14,fontWeight:700,cursor:"pointer"}}>
+                          {timerState.running?"⏸ Pause":"▶ Weiter"}
+                        </button>
+                        <button onClick={()=>{clearInterval(timerRef.current);setTimerState(null);}} style={{background:"#1e293b",color:"#64748b",border:"1px solid #334155",borderRadius:10,padding:"9px 16px",fontSize:14,cursor:"pointer"}}>
+                          ✕ Skip
+                        </button>
+                      </div>
+                      <div style={{marginTop:16,fontSize:11,color:"#334155"}}>Tippe außerhalb zum Schließen</div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Sections */}
+                {sections.map((sec,si)=>(
+                  <div key={si} style={{marginBottom:20}}>
+                    <div style={{fontSize:10,letterSpacing:2,color:wColor,textTransform:"uppercase",fontWeight:700,marginBottom:10}}>{sec.label}</div>
+                    <div style={{display:"flex",flexDirection:"column",gap:8}}>
+                      {sec.exercises.map(ex=>{
+                        const variant = getVariant(ex);
+                        const done = completedSets[ex.id]||0;
+                        const isDone = done >= (ex.sets||1);
+                        const isOpen = openEx === ex.id;
+                        const curW = weightInput[ex.id]||"";
+
+                        return (
+                          <div key={ex.id} style={{background:isDone?"#0d1a0d":"#1e293b",border:`1px solid ${isDone?"#16653444":isOpen?wColor+"55":"#334155"}`,borderRadius:14,overflow:"hidden",opacity:isDone?0.6:1,transition:"all 0.2s"}}>
+                            {/* Header */}
+                            <div onClick={()=>setOpenEx(isOpen?null:ex.id)} style={{padding:"13px 14px",cursor:"pointer",display:"flex",alignItems:"center",gap:10}}>
+                              <div style={{fontSize:20,width:32,textAlign:"center",flexShrink:0}}>{variant.emoji}</div>
+                              <div style={{flex:1,minWidth:0}}>
+                                <div style={{fontWeight:700,fontSize:14}}>{variant.name} {isDone&&"✅"}</div>
+                                <div style={{fontSize:11,color:"#475569",marginTop:1}}>{ex.muscles}</div>
+                              </div>
+                              <div style={{textAlign:"right",flexShrink:0}}>
+                                <div style={{fontSize:12,color:wColor,fontWeight:700}}>{ex.sets?`${ex.sets}×${ex.reps}`:ex.reps}</div>
+                                {ex.sets&&<div style={{display:"flex",gap:3,marginTop:3,justifyContent:"flex-end"}}>
+                                  {Array.from({length:ex.sets}).map((_,i)=>(
+                                    <div key={i} style={{width:7,height:7,borderRadius:"50%",background:i<done?wColor:"#334155"}}/>
+                                  ))}
+                                </div>}
+                              </div>
+                            </div>
+
+                            {/* Expanded */}
+                            {isOpen && (
+                              <div style={{borderTop:"1px solid #334155",padding:"12px 14px",background:"#111827"}}>
+                                {/* Variant switcher */}
+                                {ex.variants.length > 1 && (
+                                  <div style={{marginBottom:12}}>
+                                    <div style={{fontSize:9,letterSpacing:2,color:"#475569",textTransform:"uppercase",marginBottom:6}}>Variante wählen</div>
+                                    <div style={{display:"flex",gap:6,flexWrap:"wrap"}}>
+                                      {ex.variants.map((v,vi)=>(
+                                        <button key={vi} onClick={()=>setVariantOverrides(p=>({...p,[ex.id]:vi}))}
+                                          style={{background:variant===v?wColor+"22":"#1e293b",border:`1px solid ${variant===v?wColor:"#334155"}`,borderRadius:8,padding:"5px 10px",cursor:"pointer",fontSize:11,color:variant===v?wColor:"#64748b",fontWeight:600}}>
+                                          {v.emoji} {v.name}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  </div>
+                                )}
+
+                                {/* Cues */}
+                                <div style={{marginBottom:12}}>
+                                  {variant.cues.map((c,i)=>(
+                                    <div key={i} style={{display:"flex",gap:8,marginBottom:5}}>
+                                      <div style={{width:18,height:18,borderRadius:"50%",background:"#1e293b",border:`1px solid ${wColor}44`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:9,color:wColor,flexShrink:0,fontWeight:700}}>{i+1}</div>
+                                      <div style={{fontSize:12,color:"#cbd5e1",lineHeight:1.5}}>{c}</div>
+                                    </div>
+                                  ))}
+                                </div>
+
+                                {(variant.why||ex.why)&&<div style={{background:"#0f172a",borderLeft:`3px solid ${wColor}`,padding:"8px 10px",borderRadius:"0 8px 8px 0",marginBottom:10,fontSize:12,color:"#94a3b8",lineHeight:1.5}}>{variant.why||ex.why}</div>}
+                                {(variant.warning||ex.warning)&&<div style={{background:"#1a0a0a",border:"1px solid #7f1d1d",padding:"7px 10px",borderRadius:8,marginBottom:10,fontSize:11,color:"#fca5a5"}}>⚠️ {variant.warning||ex.warning}</div>}
+
+                                {stats.prs?.[ex.id]>0&&<div style={{fontSize:11,color:"#d97706",marginBottom:8}}>📈 PR: {stats.prs[ex.id]}kg &nbsp;·&nbsp; Gesamt: {stats.exTotals?.[ex.id]||0} Wdh.</div>}
+
+                                {ex.trackReps && ex.sets ? (
+                                  <div style={{display:"flex",gap:8,alignItems:"center"}}>
+                                    <div style={{display:"flex",alignItems:"center",background:"#1e293b",border:"1px solid #334155",borderRadius:8,overflow:"hidden"}}>
+                                      <input type="number" placeholder="0" value={curW}
+                                        onChange={e=>setWeightInput(p=>({...p,[ex.id]:e.target.value}))}
+                                        style={{width:52,padding:"7px 8px",background:"transparent",border:"none",color:"#e2e8f0",fontSize:13,outline:"none"}}/>
+                                      <span style={{padding:"7px 8px",fontSize:10,color:"#475569"}}>kg</span>
+                                    </div>
+                                    <button onClick={()=>logSet(ex)} disabled={isDone}
+                                      style={{flex:1,background:isDone?"#1e293b":wColor,color:isDone?"#475569":"#0a0f1e",border:"none",borderRadius:8,padding:"8px 0",fontSize:13,fontWeight:700,cursor:isDone?"default":"pointer"}}>
+                                      {isDone?"✅ Fertig":`Set ${done+1}/${ex.sets} ✓`}
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button onClick={()=>logStretch(ex)} disabled={isDone}
+                                    style={{width:"100%",background:isDone?"#1e293b":wColor,color:isDone?"#475569":"#0a0f1e",border:"none",borderRadius:8,padding:"8px 0",fontSize:13,fontWeight:700,cursor:isDone?"default":"pointer"}}>
+                                    {isDone?"✅ Fertig":"▶ Timer starten"}
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+
+                <div style={{display:"flex",gap:10,marginTop:8}}>
+                  <button onClick={saveSession} disabled={!sessionStarted||sessionSaved}
+                    style={{flex:1,background:sessionSaved?"#166534":!sessionStarted?"#1e293b":`linear-gradient(135deg,${wColor},#7c3aed)`,color:!sessionStarted?"#475569":"#fff",border:"none",borderRadius:10,padding:"12px 0",fontSize:14,fontWeight:700,cursor:(!sessionStarted||sessionSaved)?"default":"pointer"}}>
+                    {sessionSaved?"✅ Gespeichert":"💾 Workout speichern"}
+                  </button>
+                  <button onClick={()=>{setCompletedSets({});setWeights({});setWeightInput({});clearInterval(timerRef.current);setTimerState(null);setOpenEx(null);setSessionStarted(false);setSessionSaved(false);}} style={{background:"#1e293b",color:"#64748b",border:"1px solid #334155",borderRadius:10,padding:"12px 14px",fontSize:13,cursor:"pointer"}}>↺</button>
+                </div>
+              </>
+            )}
+          </>
+        )}
+
+        {/* ── DASHBOARD ── */}
+        {view === "dashboard" && (
+          <>
+            {/* ── HEATMAP ── */}
+            {(() => {
+              // Build 26-week grid (mobile-friendly, ~6 months)
+              const WEEKS = 26;
+              const today = new Date();
+              today.setHours(0,0,0,0);
+              // Start from Monday of (WEEKS) ago
+              const startDay = new Date(today);
+              const dowToday = (today.getDay()+6)%7; // 0=Mon
+              startDay.setDate(startDay.getDate() - dowToday - (WEEKS-1)*7);
+
+              // Build lookup: date -> workout record
+              const dayMap = {};
+              history.forEach(h => { dayMap[h.date] = h; });
+
+              // Build weeks array
+              const weeks = [];
+              let cur = new Date(startDay);
+              for (let w=0; w<WEEKS; w++) {
+                const days = [];
+                for (let d=0; d<7; d++) {
+                  const key = cur.toISOString().slice(0,10);
+                  days.push({ key, rec: dayMap[key]||null, isFuture: cur > today });
+                  cur.setDate(cur.getDate()+1);
+                }
+                weeks.push(days);
+              }
+
+              // Month labels: find first week of each month
+              const monthLabels = [];
+              weeks.forEach((wk,wi) => {
+                const d = new Date(wk[0].key);
+                if (d.getDate() <= 7) {
+                  monthLabels.push({ wi, label: d.toLocaleDateString("de-DE",{month:"short"}) });
+                }
+              });
+
+              const CELL = 11, GAP = 2;
+              const typeColor = { upper:"#22d3ee", lower:"#f97316", leg_runner:"#a78bfa" };
+
+              // This week stats
+              const weekStart = new Date(today);
+              weekStart.setDate(weekStart.getDate() - dowToday);
+              const weekKey = weekStart.toISOString().slice(0,10);
+              const thisWeek = history.filter(h => h.date >= weekKey);
+              const weekVol = thisWeek.reduce((a,h)=>a+h.volume,0);
+              const weekSets = thisWeek.reduce((a,h)=>a+h.sets,0);
+
+              return (
+                <div style={{marginBottom:20}}>
+                  {/* This week summary */}
+                  <div style={{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:8,marginBottom:16}}>
+                    {[
+                      ["Diese Woche",thisWeek.length,"🗓️","#22d3ee"],
+                      ["Streak",`${stats.streak}🔥`,"","#f97316"],
+                      ["Woche Vol.",weekVol>=1000?`${(weekVol/1000).toFixed(1)}t`:`${weekVol}kg`,"","#a78bfa"],
+                      ["Level",`Lv.${lvl.level}`,"","#f59e0b"],
+                    ].map(([l,v,,c])=>(
+                      <div key={l} style={{background:"#1e293b",borderRadius:10,padding:"10px 8px",border:"1px solid #334155",textAlign:"center"}}>
+                        <div style={{fontSize:8,color:"#475569",letterSpacing:1.5,textTransform:"uppercase",marginBottom:2}}>{l}</div>
+                        <div style={{fontSize:18,fontWeight:800,color:c,lineHeight:1}}>{v}</div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Heatmap */}
+                  <div style={{background:"#1e293b",borderRadius:14,padding:"14px 12px",border:"1px solid #334155"}}>
+                    <div style={{fontSize:10,letterSpacing:2,color:"#475569",textTransform:"uppercase",marginBottom:10}}>Aktivität — 26 Wochen</div>
+
+                    {/* Month labels */}
+                    <div style={{display:"flex",marginBottom:4,marginLeft:0,position:"relative",height:14}}>
+                      {monthLabels.map(({wi,label})=>(
+                        <div key={wi} style={{position:"absolute",left:wi*(CELL+GAP),fontSize:9,color:"#475569"}}>{label}</div>
+                      ))}
+                    </div>
+
+                    {/* Grid: columns = weeks, rows = days Mon-Sun */}
+                    <div style={{display:"flex",gap:GAP,overflowX:"auto",paddingBottom:4}}>
+                      {weeks.map((wk,wi)=>(
+                        <div key={wi} style={{display:"flex",flexDirection:"column",gap:GAP,flexShrink:0}}>
+                          {wk.map((day,di)=>{
+                            const rec = day.rec;
+                            const isToday = day.key === today.toISOString().slice(0,10);
+                            const color = rec ? (typeColor[rec.type]||"#22d3ee") : day.isFuture ? "transparent" : "#1a2535";
+                            const border = isToday ? "1px solid #fff" : rec ? "none" : "1px solid #243044";
+                            return (
+                              <div
+                                key={di}
+                                onClick={()=>rec&&setTooltip(tooltip?.key===day.key?null:{...rec,key:day.key})}
+                                style={{
+                                  width:CELL, height:CELL, borderRadius:2,
+                                  background:color,
+                                  border,
+                                  cursor:rec?"pointer":"default",
+                                  opacity:day.isFuture?0:1,
+                                  transition:"transform 0.1s",
+                                }}
+                                onMouseEnter={e=>{if(rec)e.currentTarget.style.transform="scale(1.4)";}}
+                                onMouseLeave={e=>{e.currentTarget.style.transform="scale(1)";}}
+                              />
+                            );
+                          })}
+                        </div>
+                      ))}
+                    </div>
+
+                    {/* Day labels */}
+                    <div style={{display:"flex",marginTop:4,gap:0}}>
+                      {["Mo","","Mi","","Fr","","So"].map((d,i)=>(
+                        <div key={i} style={{width:CELL+GAP,fontSize:8,color:"#334155",textAlign:"center"}}>{d}</div>
+                      ))}
+                    </div>
+
+                    {/* Legend */}
+                    <div style={{display:"flex",gap:12,marginTop:10,alignItems:"center",flexWrap:"wrap"}}>
+                      {Object.entries(WORKOUTS).map(([k,w])=>(
+                        <div key={k} style={{display:"flex",alignItems:"center",gap:4}}>
+                          <div style={{width:9,height:9,borderRadius:2,background:w.color}}/>
+                          <span style={{fontSize:9,color:"#475569"}}>{w.label.split(" ")[0]}</span>
+                        </div>
+                      ))}
+                      <div style={{display:"flex",alignItems:"center",gap:4}}>
+                        <div style={{width:9,height:9,borderRadius:2,background:"#1a2535",border:"1px solid #243044"}}/>
+                        <span style={{fontSize:9,color:"#475569"}}>Kein Training</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Tooltip popup */}
+                  {tooltip && (
+                    <div style={{background:"#0f172a",border:`1px solid ${typeColor[tooltip.type]||"#334155"}`,borderRadius:12,padding:"12px 14px",marginTop:8,display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+                      <div>
+                        <div style={{fontSize:13,fontWeight:700,color:typeColor[tooltip.type]||"#22d3ee"}}>{WORKOUTS[tooltip.type]?.emoji} {WORKOUTS[tooltip.type]?.label} {tooltip.legMode&&`(${tooltip.legMode==="strength"?"Kraft":"Prev."})`}</div>
+                        <div style={{fontSize:11,color:"#64748b",marginTop:2}}>{tooltip.key} · {tooltip.sets} Sets · {tooltip.volume}kg</div>
+                      </div>
+                      <div style={{textAlign:"right"}}>
+                        <div style={{fontSize:14,fontWeight:800,color:"#f59e0b"}}>+{tooltip.xp} XP</div>
+                        <div style={{fontSize:10,color:"#334155",marginTop:2,cursor:"pointer"}} onClick={()=>setTooltip(null)}>✕</div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            {/* Workout type breakdown */}
+            <div style={{marginBottom:20}}>
+              <div style={{fontSize:10,letterSpacing:2,color:"#475569",textTransform:"uppercase",marginBottom:10}}>Workout-Typen gesamt</div>
+              <div style={{display:"flex",gap:8}}>
+                {Object.entries(WORKOUTS).map(([key,w])=>(
+                  <div key={key} style={{flex:1,background:"#1e293b",borderRadius:10,padding:"10px 8px",border:`1px solid ${w.color}33`,textAlign:"center"}}>
+                    <div style={{fontSize:18}}>{w.emoji}</div>
+                    <div style={{fontSize:18,fontWeight:800,color:w.color,marginTop:2}}>{stats.workoutTypes?.[key]||0}</div>
+                    <div style={{fontSize:9,color:"#475569"}}>{w.label.split(" ")[0]}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Key exercise totals */}
+            <div style={{marginBottom:20}}>
+              <div style={{fontSize:10,letterSpacing:2,color:"#475569",textTransform:"uppercase",marginBottom:10}}>Meilenstein-Tracking</div>
+              {[
+                {id:"lat_pull",label:"Klimmzüge / Lat Pull",emoji:"💪",milestones:[50,100,250,500]},
+                {id:"rdl",label:"RDL / Deadlift",emoji:"🏋️",milestones:[],prOnly:true},
+                {id:"hip_thrust",label:"Hip Thrust / Bridge",emoji:"🍑",milestones:[100,250]},
+              ].map(ex=>{
+                const total = stats.exTotals?.[ex.id]||0;
+                const pr = stats.prs?.[ex.id];
+                const next = ex.milestones.find(v=>v>total);
+                return (
+                  <div key={ex.id} style={{background:"#1e293b",borderRadius:10,padding:"12px 14px",marginBottom:8,border:"1px solid #334155"}}>
+                    <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+                      <div>
+                        <span style={{fontWeight:600,fontSize:13}}>{ex.emoji} {ex.label}</span>
+                        {pr>0&&<span style={{fontSize:11,color:"#d97706",marginLeft:8}}>PR: {pr}kg</span>}
+                      </div>
+                      <span style={{fontSize:20,fontWeight:800,color:"#22d3ee"}}>{total}</span>
+                    </div>
+                    {next&&<><div style={{fontSize:10,color:"#475569",marginTop:3}}>→ {next} Reps ({next-total} fehlen)</div><MiniBar value={total} max={next} color="#22d3ee"/></>}
+                    {ex.prOnly&&pr>0&&<div style={{fontSize:10,color:"#475569",marginTop:3}}>Bestes Gewicht: {pr}kg</div>}
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* History */}
+            {history.length > 0 && (
+              <div>
+                <div style={{fontSize:10,letterSpacing:2,color:"#475569",textTransform:"uppercase",marginBottom:10}}>Letzte Workouts</div>
+                <div style={{display:"flex",flexDirection:"column",gap:6}}>
+                  {history.slice(0,10).map((w,i)=>{
+                    const wt = WORKOUTS[w.type];
+                    return (
+                      <div key={i} style={{background:"#1e293b",borderRadius:10,padding:"10px 14px",border:"1px solid #334155",display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+                        <div style={{display:"flex",gap:10,alignItems:"center"}}>
+                          <span style={{fontSize:18}}>{wt?.emoji||"💪"}</span>
+                          <div>
+                            <div style={{fontSize:12,fontWeight:600,color:wt?.color||"#22d3ee"}}>{wt?.label||w.type} {w.legMode&&`(${w.legMode==="strength"?"Kraft":"Prev."})`}</div>
+                            <div style={{fontSize:11,color:"#475569"}}>{w.date} · {w.sets} Sets · {w.volume}kg</div>
+                          </div>
+                        </div>
+                        <div style={{fontSize:12,color:"#f59e0b",fontWeight:700}}>+{w.xp} XP</div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </>
+        )}
+
+        {/* ── ACHIEVEMENTS ── */}
+        {view === "achievements" && (
+          <>
+            <div style={{marginBottom:12}}>
+              <div style={{fontSize:10,letterSpacing:2,color:"#475569",textTransform:"uppercase",marginBottom:6}}>{Object.keys(achievements).length}/{ACHIEVEMENTS.length} Freigeschaltet</div>
+              <MiniBar value={Object.keys(achievements).length} max={ACHIEVEMENTS.length} color="#f59e0b"/>
+            </div>
+            <div style={{display:"flex",flexDirection:"column",gap:8}}>
+              {ACHIEVEMENTS.map(a=>{
+                const unlocked = !!achievements[a.id];
+                return (
+                  <div key={a.id} style={{background:unlocked?"#1a1000":"#1e293b",border:`1px solid ${unlocked?"#d9770644":"#334155"}`,borderRadius:12,padding:"12px 14px",display:"flex",gap:12,alignItems:"center",opacity:unlocked?1:0.5}}>
+                    <div style={{fontSize:26,width:36,textAlign:"center",filter:unlocked?"none":"grayscale(1)"}}>{a.icon}</div>
+                    <div style={{flex:1}}>
+                      <div style={{fontWeight:700,fontSize:13,color:unlocked?"#fde68a":"#e2e8f0"}}>{a.title}</div>
+                      <div style={{fontSize:11,color:"#64748b",marginTop:1}}>{a.desc}</div>
+                    </div>
+                    {unlocked&&<span style={{fontSize:12,color:"#d97706"}}>✓</span>}
+                  </div>
+                );
+              })}
+            </div>
+          </>
+        )}
+
+      </div>
+    </div>
+  );
+}
+
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+</body>
+</html>
